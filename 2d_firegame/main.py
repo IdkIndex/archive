@@ -33,13 +33,26 @@ explosion_frames, explosion_durations = load_gif_frames(EXPLOSION_GIF, EXPLOSION
 
 # The GIF is a seamless loop: it holds a fade-out (frames 0-5) followed by a
 # fresh burst (frames 7-16). Reorder so ONE explosion plays once:
-# burst grows (7..end) then fades (0..5). Frame 6 is blank, so it's skipped.
+# burst grows (7...end) then fades (0...5). Frame 6 is blank, so it's skipped.
 EXPLOSION_BURST_START = 7
 EXPLOSION_FADE_END = 5
-explosion_frames = (explosion_frames[EXPLOSION_BURST_START:]
-                    + explosion_frames[:EXPLOSION_FADE_END + 1])
-explosion_durations = (explosion_durations[EXPLOSION_BURST_START:]
-                       + explosion_durations[:EXPLOSION_FADE_END + 1])
+
+
+def arrange(items):
+    return items[EXPLOSION_BURST_START:] + items[:EXPLOSION_FADE_END + 1]
+
+
+explosion_frames = arrange(explosion_frames)
+explosion_durations = arrange(explosion_durations)
+
+# small blast for explosive bullets (same GIF, scaled to the blast diameter)
+BLAST_RADIUS = 100          # ~2 enemy sizes
+gif_width = Image.open(EXPLOSION_GIF).width
+blast_frames, blast_durations = load_gif_frames(
+    EXPLOSION_GIF, 2 * BLAST_RADIUS / gif_width
+)
+blast_frames = arrange(blast_frames)
+blast_durations = arrange(blast_durations)
 
 # images
 player_img = pygame.image.load("player.png").convert_alpha()
@@ -47,23 +60,32 @@ enemy_img = pygame.image.load("enemy.png").convert_alpha()
 bullet_img = pygame.image.load("bullet.png").convert_alpha()
 dead_img = pygame.image.load("dead_enemy.png").convert_alpha()
 car_img = pygame.image.load("car.png").convert_alpha()
+bg_img = pygame.image.load("bg.png").convert()
 
 # resize
-player_img = pygame.transform.scale(player_img, (50, 50))
+player_img = pygame.transform.scale(player_img, (90, 140))
 enemy_img = pygame.transform.scale(enemy_img, (70, 50))
-bullet_img = pygame.transform.scale(bullet_img, (10, 20))
+bullet_img = pygame.transform.scale(bullet_img, (5, 8))
 dead_img = pygame.transform.scale(dead_img, (70, 50))
 dead_img.set_alpha(179)   # 70% opacity (255 * 0.7 ≈ 179)
-car_img = pygame.transform.scale(car_img, (180, 280))
+car_img = pygame.transform.scale(car_img, (90, 130))
+bg_img = pygame.transform.scale(bg_img, (600, 550))
 
 # masks
 player_mask = pygame.mask.from_surface(player_img, 254)
 enemy_mask = pygame.mask.from_surface(enemy_img, 254)
 bullet_mask = pygame.mask.from_surface(bullet_img, 254)
 
+# enemy bullets: flipped + red-tinted copy of the player's bullet
+enemy_bullet_img = pygame.transform.flip(bullet_img, False, True)
+enemy_bullet_img.fill((255, 80, 80), special_flags=pygame.BLEND_RGB_MULT)
+enemy_bullet_mask = pygame.mask.from_surface(enemy_bullet_img, 254)
+
 # fonts
 font = pygame.font.SysFont("JetBrains Mono Bold", 36)
 big_font = pygame.font.SysFont("JetBrains Mono ExtraBold", 60)
+small_font = pygame.font.SysFont("JetBrains Mono Bold", 28)
+upgrade_text = small_font.render("Upgrade: Explosive bullets", True, "yellow")
 
 # danger zone (extra 50 px at the bottom)
 DANGER_Y = 500
@@ -72,21 +94,34 @@ danger_text = font.render("DANGER ZONE", True, "black")
 danger_text_rect = danger_text.get_rect(center=danger_rect.center)
 
 # player
-player = pygame.Rect(250, 400, 50, 50)
-speed = 3
+player = pygame.Rect(250, 400, 90, 140)
+speed = 2
 
 # enemies
-enemies = [
-    pygame.Rect(100, -30, 30, 30),
-    pygame.Rect(400, -150, 30, 30)
-]
+NUM_ENEMIES = 10
 
-enemy_speed = [1, 1]
+
+def make_enemies():
+    # random x, staggered above the screen so they don't all arrive at once
+    return [
+        pygame.Rect(random.randint(0, 570), -30 - i * 50, 30, 30)
+        for i in range(NUM_ENEMIES)
+    ]
+
+
+enemies = make_enemies()
+
+enemy_speed = [1] * NUM_ENEMIES
 dead_enemies = []
 
 # bullets
 bullets = []
 bullet_speed = 8
+
+# enemy bullets
+enemy_bullets = []
+ENEMY_BULLET_SPEED = 5
+ENEMY_SHOOT_CHANCE = 0.008   # per enemy, per frame (~once every 2 s)
 
 # car
 car_x = random.randint(100, 500)
@@ -122,7 +157,31 @@ def reset_car():
 
 # game stats
 score = 0
-backup = 10
+backup = 100
+
+# explosive bullets upgrade
+EXPLOSIVE_SCORE = 51
+UPGRADE_TEXT_MS = 4000
+upgrade_start = None
+blasts = []
+
+
+def kill_enemy(i):
+    # kills enemy i: leaves a corpse, spawns a replacement, +1 score, +1 backup
+    global score, backup, speed
+    dead_enemies.append(enemies[i].copy())
+    enemies.pop(i)
+    enemy_speed.pop(i)
+
+    enemies.append(pygame.Rect(random.randint(0, 570), -30, 30, 30))
+    enemy_speed.append(1)
+
+    score += 1
+    backup += 1
+
+    if score % 5 == 0:
+        speed += 1
+
 
 game_over = False
 game_started = False
@@ -149,26 +208,26 @@ while running:
                 player.topleft = (250, 400)
                 speed = 3
 
-                enemies = [
-                    pygame.Rect(100, -30, 30, 30),
-                    pygame.Rect(400, -150, 30, 30)
-                ]
+                enemies = make_enemies()
 
-                enemy_speed = [1, 1]
+                enemy_speed = [1] * NUM_ENEMIES
                 dead_enemies = []
                 bullets = []
+                enemy_bullets = []
 
                 # reset car
                 reset_car()
 
                 score = 0
-                backup = 10
+                backup = 100
+                upgrade_start = None
+                blasts = []
 
                 game_over = False
                 game_started = False
                 start_time = pygame.time.get_ticks()
 
-    screen.fill("black")
+    screen.blit(bg_img, (0, 0))
     pygame.draw.rect(screen, "blue", danger_rect)
 
     if not game_over:
@@ -180,10 +239,10 @@ while running:
             keys = pygame.key.get_pressed()
 
             # player movement
-            if keys[pygame.K_LEFT] and player.x > 0:
+            if keys[pygame.K_LEFT] and player.x > -20:
                 player.x -= speed
 
-            if keys[pygame.K_RIGHT] and player.x < 550:
+            if keys[pygame.K_RIGHT] and player.x < 570:
                 player.x += speed
 
             if keys[pygame.K_UP] and player.y > 0:
@@ -212,6 +271,28 @@ while running:
                         game_over = True
                         break
 
+            # enemies shoot
+            for enemy in enemies:
+                if 0 < enemy.y < DANGER_Y - 100 and random.random() < ENEMY_SHOOT_CHANCE:
+                    enemy_bullets.append(pygame.Rect(enemy.x + 33, enemy.y + 50, 5, 8))
+
+            # move enemy bullets / hit player (-1 backup)
+            for eb in enemy_bullets[:]:
+                eb.y += ENEMY_BULLET_SPEED
+
+                if eb.top > 550:
+                    enemy_bullets.remove(eb)
+                    continue
+
+                offset = (eb.x - player.x, eb.y - player.y)
+                if player_mask.overlap(enemy_bullet_mask, offset):
+                    enemy_bullets.remove(eb)
+                    backup -= 1
+
+                    if backup <= 0:
+                        backup = 0
+                        game_over = True
+
             # move bullets
             for bullet in bullets[:]:
                 bullet.y -= bullet_speed
@@ -231,21 +312,27 @@ while running:
                     if enemy_mask.overlap(bullet_mask, offset):
 
                         bullets.remove(bullet)
-                        dead_enemies.append(enemy.copy())
 
-                        enemies.pop(i)
-                        enemy_speed.pop(i)
+                        if score >= EXPLOSIVE_SCORE:
+                            # explosive bullet: blast kills every enemy nearby
+                            # (enemy sprite is 70x50, so its center is +35, +25)
+                            cx, cy = enemy.x + 35, enemy.y + 25
+                            blasts.append({
+                                "pos": (cx, cy),
+                                "frame": 0,
+                                "start": pygame.time.get_ticks()
+                            })
+                            victims = [
+                                j for j, other in enumerate(enemies)
+                                if other.y + 50 > 0
+                                and math.hypot(other.x + 35 - cx, other.y + 25 - cy) <= BLAST_RADIUS
+                            ]
+                        else:
+                            victims = [i]
 
-                        # spawn replacement
-                        enemies.append(
-                            pygame.Rect(random.randint(0, 570), -30, 30, 30)
-                        )
-                        enemy_speed.append(1)
-
-                        score += 1
-
-                        if score % 5 == 0:
-                            speed += 1
+                        # highest index first so earlier indices stay valid
+                        for j in sorted(victims, reverse=True):
+                            kill_enemy(j)
 
                         break
 
@@ -309,16 +396,31 @@ while running:
                 rotated_rect = rotated_car.get_rect(center=car_rect.center)
                 car_mask = pygame.mask.from_surface(rotated_car, 128)
 
+                car_hit = False
+
                 for bullet in bullets[:]:
                     offset = (bullet.x - rotated_rect.x, bullet.y - rotated_rect.y)
 
                     if car_mask.overlap(bullet_mask, offset):
                         bullets.remove(bullet)
-                        exploding = True
-                        explosion_frame = 0
-                        explosion_frame_start = pygame.time.get_ticks()
-                        explosion_pos = car_rect.center
+                        car_hit = True
                         break
+
+                # enemy bullets can blow up the car too
+                if not car_hit:
+                    for eb in enemy_bullets[:]:
+                        offset = (eb.x - rotated_rect.x, eb.y - rotated_rect.y)
+
+                        if car_mask.overlap(enemy_bullet_mask, offset):
+                            enemy_bullets.remove(eb)
+                            car_hit = True
+                            break
+
+                if car_hit:
+                    exploding = True
+                    explosion_frame = 0
+                    explosion_frame_start = pygame.time.get_ticks()
+                    explosion_pos = car_rect.center
 
             # advance explosion animation
             if exploding:
@@ -359,6 +461,20 @@ while running:
         frame = explosion_frames[explosion_frame]
         screen.blit(frame, frame.get_rect(center=explosion_pos))
 
+    # explosive-bullet blasts
+    for blast in blasts[:]:
+        now = pygame.time.get_ticks()
+        if now - blast["start"] >= blast_durations[blast["frame"]] / EXPLOSION_SPEED:
+            blast["frame"] += 1
+            blast["start"] = now
+
+        if blast["frame"] >= len(blast_frames):
+            blasts.remove(blast)
+            continue
+
+        blast_img = blast_frames[blast["frame"]]
+        screen.blit(blast_img, blast_img.get_rect(center=blast["pos"]))
+
     # danger zone text overlay
     screen.blit(danger_text, danger_text_rect)
 
@@ -368,6 +484,10 @@ while running:
     # bullets
     for bullet in bullets:
         screen.blit(bullet_img, bullet)
+
+    # enemy bullets
+    for eb in enemy_bullets:
+        screen.blit(enemy_bullet_img, eb)
 
     # score
     score_text = font.render(f"Score: {score}", True, "white")
@@ -381,8 +501,15 @@ while running:
     if not game_started and not game_over:
         screen.blit(get_ready, (160, 200))
 
-    # achievement
-    if score >= 10:
+    # achievement / upgrade message
+    if score >= EXPLOSIVE_SCORE and upgrade_start is None:
+        upgrade_start = pygame.time.get_ticks()
+
+    if upgrade_start is not None:
+        # shown for 4 seconds, then disappears for good
+        if pygame.time.get_ticks() - upgrade_start < UPGRADE_TEXT_MS:
+            screen.blit(upgrade_text, (10, 90))
+    elif score >= 10:
         ten_text = font.render("GREAT JOB!", True, "white")
         screen.blit(ten_text, (10, 90))
 
@@ -396,5 +523,6 @@ while running:
 
     pygame.display.update()
     clock.tick(60)
+    pygame.display.flip()
 
 pygame.quit()
