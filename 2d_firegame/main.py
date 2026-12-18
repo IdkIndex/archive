@@ -46,7 +46,7 @@ explosion_frames = arrange(explosion_frames)
 explosion_durations = arrange(explosion_durations)
 
 # small blast for explosive bullets (same GIF, scaled to the blast diameter)
-BLAST_RADIUS = 100          # ~2 enemy sizes
+BLAST_RADIUS = 100          # instant death radius (~2 enemy widths)
 gif_width = Image.open(EXPLOSION_GIF).width
 blast_frames, blast_durations = load_gif_frames(
     EXPLOSION_GIF, 2 * BLAST_RADIUS / gif_width
@@ -165,11 +165,27 @@ UPGRADE_TEXT_MS = 4000
 upgrade_start = None
 blasts = []
 
+# enemies flung by a blast: they fly, kill any enemy they hit, then land
+flung = []
+FLING_RADIUS = 165         # fling radius (~3.3 enemy widths)
+FLING_SPEED = 12          # launch speed (px/frame)
+FLING_FRICTION = 0.93     # slows down each frame (~170 px of travel)
+
+
+def add_corpse(rect, angle=0):
+    # corpse keeps the angle the enemy died at (0 for a normal death)
+    if angle % 360 == 0:
+        img = dead_img
+    else:
+        img = pygame.transform.rotate(dead_img, angle)
+        img.set_alpha(179)   # same 70% opacity as the normal corpse
+    dead_enemies.append({"rect": rect.copy(), "img": img})
+
 
 def kill_enemy(i):
     # kills enemy i: leaves a corpse, spawns a replacement, +1 score, +1 backup
-    global score, backup, speed
-    dead_enemies.append(enemies[i].copy())
+    global score, backup
+    add_corpse(enemies[i])
     enemies.pop(i)
     enemy_speed.pop(i)
 
@@ -179,8 +195,25 @@ def kill_enemy(i):
     score += 1
     backup += 1
 
-    if score % 5 == 0:
-        speed += 1
+
+def kill_flung(f):
+    # a flung enemy dies when it crashes: corpse, replacement, +1 score, +1 backup
+    global score, backup
+    add_corpse(f["rect"], f["angle"])   # dies at its current spin angle
+    flung.remove(f)
+
+    enemies.append(pygame.Rect(random.randint(0, 570), -30, 30, 30))
+    enemy_speed.append(1)
+
+    score += 1
+    backup += 1
+
+
+def index_of(rect):
+    # position of this exact Rect object in the enemies list
+    for k, e in enumerate(enemies):
+        if e is rect:
+            return k
 
 
 game_over = False
@@ -206,7 +239,7 @@ while running:
             # restart
             if event.key == pygame.K_SPACE and game_over:
                 player.topleft = (250, 400)
-                speed = 3
+                speed = 2
 
                 enemies = make_enemies()
 
@@ -222,6 +255,7 @@ while running:
                 backup = 100
                 upgrade_start = None
                 blasts = []
+                flung = []
 
                 game_over = False
                 game_started = False
@@ -248,12 +282,12 @@ while running:
             if keys[pygame.K_UP] and player.y > 0:
                 player.y -= speed
 
-            if keys[pygame.K_DOWN] and player.y < 450:
+            if keys[pygame.K_DOWN] and player.y < 400:
                 player.y += speed
 
             # move dead bodies
             for dead_enemy in dead_enemies:
-                dead_enemy.y += 1
+                dead_enemy["rect"].y += 1
 
             # move enemies
             for i, enemy in enumerate(enemies):
@@ -264,7 +298,7 @@ while running:
                     backup -= 1
 
                     enemy.y = -30
-                    enemy.x = random.randint(0, 570)
+                    enemy.x = random.randint(0, 570) #dead enemies gets tele'd back
 
                     if backup <= 0:
                         backup = 0
@@ -314,7 +348,8 @@ while running:
                         bullets.remove(bullet)
 
                         if score >= EXPLOSIVE_SCORE:
-                            # explosive bullet: blast kills every enemy nearby
+                            # explosive bullet: the hit enemy dies, every other
+                            # enemy in the blast gets flung away from the center
                             # (enemy sprite is 70x50, so its center is +35, +25)
                             cx, cy = enemy.x + 35, enemy.y + 25
                             blasts.append({
@@ -322,19 +357,78 @@ while running:
                                 "frame": 0,
                                 "start": pygame.time.get_ticks()
                             })
-                            victims = [
-                                j for j, other in enumerate(enemies)
-                                if other.y + 50 > 0
-                                and math.hypot(other.x + 35 - cx, other.y + 25 - cy) <= BLAST_RADIUS
-                            ]
-                        else:
-                            victims = [i]
 
-                        # highest index first so earlier indices stay valid
-                        for j in sorted(victims, reverse=True):
-                            kill_enemy(j)
+                            # distance from the blast to every other enemy that is
+                            # (at least partly) on screen
+                            in_range = [
+                                (other, math.hypot(other.x + 35 - cx, other.y + 25 - cy))
+                                for other in enemies
+                                if other is not enemy and other.y + 50 > 0
+                            ]
+                            doomed = [o for o, d in in_range if d <= BLAST_RADIUS]
+                            nearby = [o for o, d in in_range if BLAST_RADIUS < d <= FLING_RADIUS]
+
+                            for other in nearby:
+                                k = index_of(other)
+                                enemies.pop(k)
+                                enemy_speed.pop(k)
+
+                                dx, dy = other.x + 35 - cx, other.y + 25 - cy
+                                dist = math.hypot(dx, dy)
+                                if dist == 0:
+                                    ang = random.uniform(0, 2 * math.pi)
+                                    dx, dy, dist = math.cos(ang), math.sin(ang), 1
+
+                                flung.append({
+                                    "rect": other,
+                                    "x": float(other.x),
+                                    "y": float(other.y),
+                                    "vx": dx / dist * FLING_SPEED,
+                                    "vy": dy / dist * FLING_SPEED,
+                                    "angle": 0,
+                                    "spin": random.choice([-1, 1]) * FLING_SPEED * 1.5
+                                })
+
+                            # the hit enemy and everything in the inner radius die
+                            for victim in [enemy] + doomed:
+                                kill_enemy(index_of(victim))
+                        else:
+                            kill_enemy(i)
 
                         break
+
+            # flung enemies: fly, kill any enemy they crash into, then land
+            for f in flung[:]:
+                r = f["rect"]
+
+                f["x"] += f["vx"]
+                f["y"] += f["vy"]
+                f["vx"] *= FLING_FRICTION
+                f["vy"] *= FLING_FRICTION
+                f["angle"] += f["spin"]
+                f["spin"] *= FLING_FRICTION
+
+                f["x"] = max(0, min(570, f["x"]))
+                r.topleft = (round(f["x"]), round(f["y"]))
+
+                # enemies hit by a flung one just die (they are NOT flung)
+                crashed = [
+                    k for k, other in enumerate(enemies)
+                    if enemy_mask.overlap(enemy_mask, (other.x - r.x, other.y - r.y))
+                ]
+                for k in sorted(crashed, reverse=True):
+                    kill_enemy(k)
+
+                # the flung enemy dies in the crash too
+                if crashed:
+                    kill_flung(f)
+                    continue
+
+                # stopped -> back to being a normal enemy
+                if math.hypot(f["vx"], f["vy"]) < 0.8:
+                    enemies.append(r)
+                    enemy_speed.append(1)
+                    flung.remove(f)
 
             # player-enemy collision
             for i, enemy in enumerate(enemies[:]):
@@ -346,7 +440,7 @@ while running:
 
                 if player_mask.overlap(enemy_mask, offset):
 
-                    dead_enemies.append(enemy.copy())
+                    add_corpse(enemy)
 
                     enemies.pop(i)
                     enemy_speed.pop(i)
@@ -440,12 +534,19 @@ while running:
                     reset_car()
 
     # draw dead bodies first
-    for enemy in dead_enemies:
-        screen.blit(dead_img, enemy)
+    for dead_enemy in dead_enemies:
+        r = dead_enemy["rect"]
+        img = dead_enemy["img"]
+        screen.blit(img, img.get_rect(center=(r.x + 35, r.y + 25)))
 
     # living enemies
     for enemy in enemies:
         screen.blit(enemy_img, enemy)
+
+    # flung enemies (spinning)
+    for f in flung:
+        spun = pygame.transform.rotate(enemy_img, f["angle"])
+        screen.blit(spun, spun.get_rect(center=(f["rect"].x + 35, f["rect"].y + 25)))
 
     # car
     if car_visible:
@@ -506,7 +607,7 @@ while running:
         upgrade_start = pygame.time.get_ticks()
 
     if upgrade_start is not None:
-        # shown for 4 seconds, then disappears for good
+        # shown for 4 seconds, then disappears for good **NOTE TO SELF** wtf is "for good"
         if pygame.time.get_ticks() - upgrade_start < UPGRADE_TEXT_MS:
             screen.blit(upgrade_text, (10, 90))
     elif score >= 10:
@@ -526,3 +627,4 @@ while running:
     pygame.display.flip()
 
 pygame.quit()
+#READY TO SHIP AS v1.0
